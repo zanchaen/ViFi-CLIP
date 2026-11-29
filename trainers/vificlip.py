@@ -1,6 +1,7 @@
 import os.path as osp
 from collections import OrderedDict
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -185,7 +186,16 @@ class ViFiCLIP(nn.Module):
         # Now again attach the batch dimensions
         image_features = image_features.view(b, t, -1)  # [B, T, 512]
         # Now take the mean along the temporal direction
-        image_features = image_features.mean(dim=1, keepdim=False)  # image features are now ready
+        # TDIFF_ALPHA>0: add an order-sensitive term (late-half mean - early-half mean), no new parameters
+        alpha = float(os.environ.get('TDIFF_ALPHA', '0'))
+        if alpha > 0:
+            half = t // 2
+            mean_f = image_features.mean(dim=1)
+            diff_f = image_features[:, half:].mean(dim=1) - image_features[:, :half].mean(dim=1)
+            image_features = mean_f / mean_f.norm(dim=-1, keepdim=True) \
+                + alpha * diff_f / (diff_f.norm(dim=-1, keepdim=True) + 1e-6)
+        else:
+            image_features = image_features.mean(dim=1, keepdim=False)  # image features are now ready
 
         # Finally, make the text features
         text_features = self.text_encoder(prompts, tokenized_prompts)
