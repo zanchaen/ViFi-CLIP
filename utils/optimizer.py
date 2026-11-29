@@ -39,7 +39,14 @@ def set_weight_decay(model, skip_list=(), skip_keywords=(), weight_decay=0.001, 
 def build_optimizer(config, model):
     model = model.module if hasattr(model, 'module') else model
 
-    optimizer = optim.AdamW(model.parameters(), lr=config.TRAIN.LR,
+    import os
+    head_lr = float(os.environ.get('MOTION_LR', '1e-4'))
+    head = [p for n, p in model.named_parameters() if 'motion_proto' in n]
+    rest = [p for n, p in model.named_parameters() if 'motion_proto' not in n]
+    groups = [{'params': rest}]
+    if head:  # only when MOTION_HEAD=1; otherwise identical to the original optimizer
+        groups.append({'params': head, 'lr': head_lr})
+    optimizer = optim.AdamW(groups, lr=config.TRAIN.LR,
                             weight_decay=config.TRAIN.WEIGHT_DECAY,
                             betas=(0.9, 0.98), eps=1e-8, )
 

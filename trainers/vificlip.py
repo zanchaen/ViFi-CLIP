@@ -1,7 +1,7 @@
+import os
 import os.path as osp
 from collections import OrderedDict
 import math
-import os
 
 import torch
 import torch.nn as nn
@@ -171,6 +171,11 @@ class ViFiCLIP(nn.Module):
         self.text_encoder = TextEncoder(clip_model)
         self.logit_scale = clip_model.logit_scale
         self.dtype = clip_model.dtype
+        # MOTION_HEAD=1: zero-initialised per-class motion prototypes (n_cls x 512).
+        # Starts exactly as ViFi-CLIP and only adds what the order-sensitive feature can explain.
+        self.use_motion = os.environ.get('MOTION_HEAD', '0') == '1'
+        if self.use_motion:
+            self.motion_proto = nn.Parameter(torch.zeros(len(classnames), clip_model.visual.output_dim))
     def forward(self, image):
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
@@ -185,6 +190,7 @@ class ViFiCLIP(nn.Module):
         image_features = self.image_encoder(image.type(self.dtype))
         # Now again attach the batch dimensions
         image_features = image_features.view(b, t, -1)  # [B, T, 512]
+        frames_f = image_features
         # Now take the mean along the temporal direction
         # TDIFF_ALPHA>0: add an order-sensitive term (late-half mean - early-half mean), no new parameters
         alpha = float(os.environ.get('TDIFF_ALPHA', '0'))
@@ -203,6 +209,14 @@ class ViFiCLIP(nn.Module):
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
         logits = logit_scale * image_features @ text_features.t()
+
+        if self.use_motion:
+            # order-sensitive feature: late-half mean minus early-half mean (sign flips when reversed)
+            frames = frames_f.float()
+            half = t // 2
+            diff_f = frames[:, half:].mean(dim=1) - frames[:, :half].mean(dim=1)
+            diff_f = diff_f / (diff_f.norm(dim=-1, keepdim=True) + 1e-6)
+            logits = logits + logit_scale * diff_f @ self.motion_proto.float().t()
 
         return logits
 
