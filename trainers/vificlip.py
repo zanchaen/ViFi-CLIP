@@ -171,11 +171,26 @@ class ViFiCLIP(nn.Module):
         self.text_encoder = TextEncoder(clip_model)
         self.logit_scale = clip_model.logit_scale
         self.dtype = clip_model.dtype
-        # MOTION_HEAD=1: zero-initialised per-class motion prototypes (n_cls x 512).
+        # MOTION_HEAD=1: zero-initialised motion branch added to the ViFi-CLIP logits.
+        #   MOTION_SEGS=S : split the T frames into S segments and use the S-1 differences
+        #                   between neighbouring segment means (S=2: late half - early half).
+        #   MOTION_TEXT=1 : build each class's motion vector from its text embedding through a
+        #                   shared zero-initialised matrix W (one per difference) instead of
+        #                   learning a free vector per class.
         # Starts exactly as ViFi-CLIP and only adds what the order-sensitive feature can explain.
         self.use_motion = os.environ.get('MOTION_HEAD', '0') == '1'
         if self.use_motion:
-            self.motion_proto = nn.Parameter(torch.zeros(len(classnames), clip_model.visual.output_dim))
+            dim = clip_model.visual.output_dim
+            self.motion_segs = int(os.environ.get('MOTION_SEGS', '2'))
+            self.motion_text = os.environ.get('MOTION_TEXT', '0') == '1'
+            # MOTION_POOL=arp: one order feature with weights rising linearly from -1 (first frame)
+            #                  to +1 (last frame), i.e. approximate rank pooling (Bilen et al.).
+            self.motion_pool = os.environ.get('MOTION_POOL', 'seg')
+            n_diff = 1 if self.motion_pool == 'arp' else self.motion_segs - 1
+            if self.motion_text:
+                self.motion_proto_W = nn.Parameter(torch.zeros(n_diff, dim, dim))
+            else:
+                self.motion_proto = nn.Parameter(torch.zeros(n_diff, len(classnames), dim))
     def forward(self, image):
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
@@ -211,12 +226,22 @@ class ViFiCLIP(nn.Module):
         logits = logit_scale * image_features @ text_features.t()
 
         if self.use_motion:
-            # order-sensitive feature: late-half mean minus early-half mean (sign flips when reversed)
+            # order-sensitive features: differences between neighbouring segment means
+            # (sign flips when the video is reversed)
             frames = frames_f.float()
-            half = t // 2
-            diff_f = frames[:, half:].mean(dim=1) - frames[:, :half].mean(dim=1)
+            if self.motion_pool == 'arp':
+                w = torch.linspace(-1.0, 1.0, t, device=frames.device)                              # [T]
+                diff_f = (frames * w[None, :, None]).mean(dim=1, keepdim=True)                      # [B,1,D]
+            else:
+                segs = torch.stack([c.mean(dim=1) for c in frames.chunk(self.motion_segs, dim=1)], dim=1)  # [B,S,D]
+                diff_f = segs[:, 1:] - segs[:, :-1]                                                 # [B,S-1,D]
             diff_f = diff_f / (diff_f.norm(dim=-1, keepdim=True) + 1e-6)
-            logits = logits + logit_scale * diff_f @ self.motion_proto.float().t()
+            if self.motion_text:
+                # class motion vectors from text: P[s, c] = W[s] @ text[c]
+                protos = torch.einsum('cd,sed->sce', text_features.float(), self.motion_proto_W.float())
+            else:
+                protos = self.motion_proto.float()                                                  # [S-1,C,D]
+            logits = logits + logit_scale * torch.einsum('bsd,scd->bc', diff_f, protos)
 
         return logits
 
