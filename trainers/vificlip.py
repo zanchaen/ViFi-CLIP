@@ -191,6 +191,13 @@ class ViFiCLIP(nn.Module):
                 self.motion_proto_W = nn.Parameter(torch.zeros(n_diff, dim, dim))
             else:
                 self.motion_proto = nn.Parameter(torch.zeros(n_diff, len(classnames), dim))
+            # MOTION_SPEED=1: the order feature above is L2-normalised, so it keeps only the
+            # direction of change and drops how much the frames change. This adds that amount back
+            # as one scalar per video (mean distance between neighbouring normalised frame
+            # embeddings) with one zero-initialised weight per class.
+            self.motion_speed = os.environ.get('MOTION_SPEED', '0') == '1'
+            if self.motion_speed:
+                self.motion_proto_speed = nn.Parameter(torch.zeros(len(classnames)))
     def forward(self, image):
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
@@ -242,6 +249,10 @@ class ViFiCLIP(nn.Module):
             else:
                 protos = self.motion_proto.float()                                                  # [S-1,C,D]
             logits = logits + logit_scale * torch.einsum('bsd,scd->bc', diff_f, protos)
+            if self.motion_speed:
+                fn = frames / (frames.norm(dim=-1, keepdim=True) + 1e-6)                            # [B,T,D]
+                speed = (fn[:, 1:] - fn[:, :-1]).norm(dim=-1).mean(dim=1)                           # [B]
+                logits = logits + logit_scale * speed[:, None] * self.motion_proto_speed.float()[None, :]
 
         return logits
 
