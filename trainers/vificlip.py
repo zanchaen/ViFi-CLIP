@@ -10,6 +10,7 @@ from torch.cuda.amp import GradScaler, autocast
 
 from clip import clip
 from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
+from trainers import motion_flow
 
 _tokenizer = _Tokenizer()
 
@@ -198,6 +199,32 @@ class ViFiCLIP(nn.Module):
             self.motion_speed = os.environ.get('MOTION_SPEED', '0') == '1'
             if self.motion_speed:
                 self.motion_proto_speed = nn.Parameter(torch.zeros(len(classnames)))
+        # MOTION_FLOW=1: sliced motion transport on patch tokens (trainers/motion_flow.py).
+        #   logit_c += logit_scale * rho * <feats / scale, W_c>, feats = (up, down, side, out, in),
+        #   W zero-initialised, rho = share of motion that survives the fixed filters.
+        #   Only W is learned; the measurement sends no gradient into the encoder.
+        self.use_flow = os.environ.get('MOTION_FLOW', '0') == '1'
+        if self.use_flow:
+            vis = clip_model.visual
+            vis.keep_tokens = True
+            self.mf_attn_layer = int(os.environ.get('MF_ATTN_LAYER', '-1'))
+            vis.transformer.resblocks[self.mf_attn_layer].keep_attn = True
+            self.mf_idx = motion_flow.axis_index()
+            self.motion_flow_W = nn.Parameter(torch.zeros(len(classnames), len(self.mf_idx)))
+            # running scale of each feature (like BatchNorm without centring), saved with the model
+            self.register_buffer('mf_scale', torch.ones(len(self.mf_idx)))
+            self.register_buffer('mf_ready', torch.zeros(()))
+
+    def flow_inputs(self, b, t):
+        """Patch tokens [B,T,N,D] and CLS->patch attention [B,T,N] kept by the last image-encoder call."""
+        vis = self.image_encoder
+        tok = vis.last_tokens
+        n = tok.shape[1]
+        tok = tok.view(b, t, n, -1)
+        att = vis.transformer.resblocks[self.mf_attn_layer].last_attn
+        att = att[:, 1:1 + n].reshape(b, t, n) if att is not None else None
+        return tok, att
+
     def forward(self, image):
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
@@ -253,6 +280,21 @@ class ViFiCLIP(nn.Module):
                 fn = frames / (frames.norm(dim=-1, keepdim=True) + 1e-6)                            # [B,T,D]
                 speed = (fn[:, 1:] - fn[:, :-1]).norm(dim=-1).mean(dim=1)                           # [B]
                 logits = logits + logit_scale * speed[:, None] * self.motion_proto_speed.float()[None, :]
+
+        if self.use_flow:
+            with torch.no_grad():
+                tok, att = self.flow_inputs(b, t)
+                feats, rho = motion_flow.features(tok, att)                                         # [B,5], [B]
+                feats = feats[:, self.mf_idx]
+                if self.training:
+                    cur = feats.abs().mean(0).clamp(min=1e-6)
+                    if self.mf_ready.item() == 0:
+                        self.mf_scale.copy_(cur)
+                        self.mf_ready.fill_(1)
+                    else:
+                        self.mf_scale.mul_(0.99).add_(0.01 * cur)
+                f = feats / self.mf_scale
+            logits = logits + logit_scale * rho[:, None] * (f @ self.motion_flow_W.float().t())
 
         return logits
 

@@ -184,6 +184,9 @@ class ResidualAttentionBlock_ViFi_CLIP(nn.Module):
         # and the visual branch
         self.text_layer = text_layer
         self.attn_mask = attn_mask
+        # MOTION_FLOW: keep this block's CLS -> token attention (head average, detached)
+        self.keep_attn = False
+        self.last_attn = None
         if i != 0:
             self.add_prompt = add_prompt
             if self.add_prompt:
@@ -201,6 +204,10 @@ class ResidualAttentionBlock_ViFi_CLIP(nn.Module):
 
     def attention(self, x: torch.Tensor):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
+        if self.keep_attn:
+            out, w = self.attn(x, x, x, need_weights=True, average_attn_weights=True, attn_mask=self.attn_mask)
+            self.last_attn = w[:, 0, :].detach()  # [N, L]: CLS row
+            return out
         return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
 
     def forward(self, x: torch.Tensor):
@@ -285,6 +292,9 @@ class VisionTransformer(nn.Module):
 
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
+        # MOTION_FLOW: keep the final patch tokens (after ln_post, detached)
+        self.keep_tokens = False
+        self.last_tokens = None
 
     def forward(self, x: torch.Tensor):
         x = self.conv1(x)  # shape = [*, width, grid, grid]
@@ -308,6 +318,10 @@ class VisionTransformer(nn.Module):
         x = x.permute(1, 0, 2)  # NLD -> LND
         x = self.transformer(x)
         x = x.permute(1, 0, 2)  # LND -> NLD
+
+        if self.keep_tokens:
+            n_patch = self.positional_embedding.shape[0] - 1
+            self.last_tokens = self.ln_post(x[:, 1:1 + n_patch, :]).detach()
 
         x = self.ln_post(x[:, 0, :])
 
