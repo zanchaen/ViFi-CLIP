@@ -255,9 +255,15 @@ class Transformer(nn.Module):
 
     def forward(self, x: torch.Tensor):
         # GRAD_CKPT=1: gradient checkpointing (same math, less GPU memory, slower)
-        if self.training and torch.is_grad_enabled() and os.environ.get('GRAD_CKPT', '0') == '1':
-            for blk in self.resblocks:
-                x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+        use_ckpt = self.training and torch.is_grad_enabled() and os.environ.get('GRAD_CKPT', '0') == '1'
+        keep = getattr(self, 'keep_layers', ())
+        if use_ckpt or keep:
+            # MOTION_FLOW: also keep the (detached) output of the blocks listed in keep_layers
+            self.kept = {}
+            for i, blk in enumerate(self.resblocks):
+                x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False) if use_ckpt else blk(x)
+                if i in keep:
+                    self.kept[i] = x.detach()
             return x
         return self.resblocks(x)
 
@@ -292,9 +298,9 @@ class VisionTransformer(nn.Module):
 
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
-        # MOTION_FLOW: keep the final patch tokens (after ln_post, detached)
+        # MOTION_FLOW: keep patch tokens of the blocks in self.transformer.keep_layers (detached)
         self.keep_tokens = False
-        self.last_tokens = None
+        self.layer_tokens = {}
 
     def forward(self, x: torch.Tensor):
         x = self.conv1(x)  # shape = [*, width, grid, grid]
@@ -320,8 +326,10 @@ class VisionTransformer(nn.Module):
         x = x.permute(1, 0, 2)  # LND -> NLD
 
         if self.keep_tokens:
+            # raw residual-stream patch tokens of the kept blocks: {block index: [N, n_patch, width]}
             n_patch = self.positional_embedding.shape[0] - 1
-            self.last_tokens = self.ln_post(x[:, 1:1 + n_patch, :]).detach()
+            self.layer_tokens = {i: v.permute(1, 0, 2)[:, 1:1 + n_patch, :]
+                                 for i, v in getattr(self.transformer, 'kept', {}).items()}
 
         x = self.ln_post(x[:, 0, :])
 

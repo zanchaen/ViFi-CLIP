@@ -207,6 +207,9 @@ class ViFiCLIP(nn.Module):
         if self.use_flow:
             vis = clip_model.visual
             vis.keep_tokens = True
+            n_blocks = len(vis.transformer.resblocks)
+            self.mf_token_layer = int(os.environ.get('MF_TOKEN_LAYER', '8')) % n_blocks
+            vis.transformer.keep_layers = [self.mf_token_layer]
             self.mf_attn_layer = int(os.environ.get('MF_ATTN_LAYER', '-1'))
             vis.transformer.resblocks[self.mf_attn_layer].keep_attn = True
             self.mf_idx = motion_flow.axis_index()
@@ -215,10 +218,10 @@ class ViFiCLIP(nn.Module):
             self.register_buffer('mf_scale', torch.ones(len(self.mf_idx)))
             self.register_buffer('mf_ready', torch.zeros(()))
 
-    def flow_inputs(self, b, t):
+    def flow_inputs(self, b, t, layer=None):
         """Patch tokens [B,T,N,D] and CLS->patch attention [B,T,N] kept by the last image-encoder call."""
         vis = self.image_encoder
-        tok = vis.last_tokens
+        tok = vis.layer_tokens[self.mf_token_layer if layer is None else layer]
         n = tok.shape[1]
         tok = tok.view(b, t, n, -1)
         att = vis.transformer.resblocks[self.mf_attn_layer].last_attn

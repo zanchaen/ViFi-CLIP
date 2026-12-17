@@ -26,11 +26,11 @@ from trainers import vificlip, motion_flow as mf  # noqa: E402
 from datasets.build import img_norm_cfg  # noqa: E402
 from tools.dump_features import build_loader  # noqa: E402
 
-SETTINGS = {  # (time, space, attention) filter strengths
-    'off': (0.0, 0.0, 0.0),
-    'mid': (0.5, 0.5, 0.5),
-    'mid_noattn': (0.5, 0.5, 0.0),
-    'strong': (1.0, 1.0, 1.0),
+LAYERS = [5, 8, 11]          # encoder blocks whose patch tokens are compared (0-based, 11 = last)
+SETTINGS = {  # (time, space, attention, artifact-norm) filter strengths
+    'off': (0.0, 0.0, 0.0, 0.0),
+    'off_mask': (0.0, 0.0, 0.0, 2.0),
+    'mid_mask': (0.5, 0.5, 0.0, 2.0),
 }
 SHOW = ['stand', 'sit', 'jump', 'throw', 'clap', 'wave', 'run', 'walk']
 
@@ -65,7 +65,7 @@ def attention_centre_stats(att):
     return dist, (a * central).sum(-1)
 
 
-def draw(path, title, imgs, maps, att):
+def draw(path, title, imgs, maps, att, nrm):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -89,7 +89,8 @@ def draw(path, title, imgs, maps, att):
     ax[1, 2].set_xlabel('moment'); ax[1, 2].set_ylabel('row')
     cols = maps['m3'][0].view(-1, mf.GRID, mf.GRID).sum(-2).T.cpu()
     ax[1, 3].imshow(cols, aspect='auto', cmap='viridis'); ax[1, 3].set_title('cols x time')
-    ax[1, 4].axis('off')
+    ax[1, 4].imshow(nrm.float().mean(0).view(mf.GRID, mf.GRID).cpu(), cmap='magma')
+    ax[1, 4].set_title('token norm (artifacts bright)')
     for a in ax.flat:
         if a is not ax[1, 2] and a is not ax[1, 3]:
             a.set_xticks([]); a.set_yticks([])
@@ -117,9 +118,10 @@ def main():
     logger.info(f'loaded {args.resume}: {model.load_state_dict(sd, strict=False)}')
 
     ann = args.list or cfg.DATA.TRAIN_FILE
+    model.image_encoder.transformer.keep_layers = list(LAYERS)
     ds, loader = build_loader(cfg, ann)
     files = [osp.basename(v['filename']) for v in ds.video_infos]
-    rows, drawn, att_d, att_c = [], set(), [], []
+    rows, drawn, att_d, att_c, masked = [], set(), [], [], {L: [] for L in LAYERS}
     idx = 0
     for i, batch in enumerate(loader):
         imgs = batch['imgs'].cuda(non_blocking=True)
@@ -127,25 +129,32 @@ def main():
         labels = batch['label'].reshape(-1).tolist()
         with torch.autocast('cuda', enabled=cfg.TRAIN.OPT_LEVEL != 'O0'):
             model.image_encoder(imgs.reshape(-1, c, h, w).type(model.dtype))
-        tok, att = model.flow_inputs(b, t)
-        d, cshare = attention_centre_stats(att)
-        att_d += d.tolist(); att_c += cshare.tolist()
         per = {}
-        for name, (st, ss, sa) in SETTINGS.items():
-            f, r, maps = mf.features(tok, att, return_maps=True, s_time=st, s_space=ss, s_attn=sa, attn_clip=0.99)
-            per[name] = (f.cpu(), r.cpu(), maps)
+        for L in LAYERS:
+            tok, att = model.flow_inputs(b, t, layer=L)
+            if L == LAYERS[0]:
+                d, cshare = attention_centre_stats(att)
+                att_d += d.tolist(); att_c += cshare.tolist()
+            nrm = tok.float().norm(dim=-1)
+            masked[L] += (nrm > 2.0 * nrm.median(dim=-1, keepdim=True).values).float().mean((1, 2)).tolist()
+            for name, (st, ss, sa, nk) in SETTINGS.items():
+                f, r, maps = mf.features(tok, att, return_maps=True, s_time=st, s_space=ss, s_attn=sa,
+                                         attn_clip=0.99, norm_k=nk)
+                per[(L, name)] = (f.cpu(), r.cpu(), maps)
+            for j in range(b):
+                cname = class_names[labels[j]]
+                if cname in ('stand', 'sit', 'jump', 'throw') and (cname, L) not in drawn:
+                    maps = {k: v[j:j + 1] for k, v in per[(L, 'mid_mask')][2].items()}
+                    draw(osp.join(args.out, f'maps_{cname}_L{L}.png'), f'{cname} (block {L}): {files[idx + j]}',
+                         imgs[j], maps, att[j:j + 1], nrm[j])
+                    drawn.add((cname, L))
         for j in range(b):
             row = dict(file=files[idx], label=class_names[labels[j]])
-            for name, (f, r, _) in per.items():
+            for (L, name), (f, r, _) in per.items():
                 for k, fn in enumerate(mf.FEATURE_NAMES):
-                    row[f'{name}_{fn}'] = float(f[j, k])
-                row[f'{name}_rho'] = float(r[j])
+                    row[f'L{L}_{name}_{fn}'] = float(f[j, k])
+                row[f'L{L}_{name}_rho'] = float(r[j])
             rows.append(row)
-            cname = class_names[labels[j]]
-            if cname in SHOW and cname not in drawn:
-                maps = {k: v[j:j + 1] for k, v in per['mid'][2].items()}
-                draw(osp.join(args.out, f'maps_{cname}.png'), f'{cname}: {files[idx]}', imgs[j], maps, att[j:j + 1])
-                drawn.add(cname)
             idx += 1
         if i % 20 == 0:
             logger.info(f'{i}/{len(loader)}')
@@ -153,19 +162,27 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(osp.join(args.out, 'features.csv'), index=False)
     lines = [f'videos: {len(df)} from {ann}',
-             f'attention centroid distance from image centre: mean {np.mean(att_d):.2f} patches '
-             f'(uniform attention would be ~0; a random point ~5)',
-             f'attention share in the central 4x4 patches: mean {100 * np.mean(att_c):.1f}% (uniform = 8.2%)', '']
-    for name in SETTINGS:
-        r = df[f'{name}_rho']
-        lines.append(f'[{name}] rho: mean {r.mean():.3f}, 10%/50%/90% = '
-                     f'{r.quantile(.1):.3f}/{r.quantile(.5):.3f}/{r.quantile(.9):.3f}')
-        sub = df[df.label.isin(SHOW)].groupby('label')[[f'{name}_{k}' for k in mf.FEATURE_NAMES]].mean()
-        sub = sub / df[[f'{name}_{k}' for k in mf.FEATURE_NAMES]].abs().mean().values   # same scaling as training
-        sub.columns = mf.FEATURE_NAMES
-        sub['up-down'] = sub['up'] - sub['down']
-        lines.append(sub.round(2).to_string())
-        lines.append('')
+             f'attention share in the central 4x4 patches: mean {100 * np.mean(att_c):.1f}% (uniform = 8.2%)',
+             'artifact-like tokens (norm > 2 x median): ' +
+             ', '.join(f'block {L}: {100 * np.mean(masked[L]):.1f}%' for L in LAYERS), '',
+             'config            rho   stand(up-down)  sit(up-down)  stand-sit   (values scaled like training)']
+    tables = {}
+    for L in LAYERS:
+        for name in SETTINGS:
+            cols = [f'L{L}_{name}_{k}' for k in mf.FEATURE_NAMES]
+            sub = df.groupby('label')[cols].mean() / df[cols].abs().mean().values
+            sub.columns = mf.FEATURE_NAMES
+            sub['up-down'] = sub['up'] - sub['down']
+            tables[(L, name)] = sub
+            st, si = sub.loc['stand', 'up-down'], sub.loc['sit', 'up-down']
+            lines.append(f'block {L:2d} {name:9s} {df[f"L{L}_{name}_rho"].mean():.3f}   {st:+.2f}           '
+                         f'{si:+.2f}         {st - si:+.2f}')
+    lines.append('')
+    lines.append('expected if the idea works: stand(up-down) > 0, sit(up-down) < 0, stand-sit clearly > 0')
+    lines.append('note: only 4 training videos per class, so class means are noisy')
+    for key in [(L, 'mid_mask') for L in LAYERS]:
+        lines.append(f'\n[block {key[0]} mid_mask] per class')
+        lines.append(tables[key].loc[[c for c in SHOW if c in tables[key].index]].round(2).to_string())
     txt = '\n'.join(lines)
     open(osp.join(args.out, 'summary.txt'), 'w').write(txt)
     print(txt)

@@ -29,18 +29,25 @@ def filter_strengths():
     """Fixed filter strengths in [0, 1] (0 = filter off). Chosen once on training videos, then fixed."""
     return dict(s_time=float(os.environ.get('MF_S_TIME', '0.5')),
                 s_space=float(os.environ.get('MF_S_SPACE', '0.5')),
-                s_attn=float(os.environ.get('MF_S_ATTN', '0.5')),
-                attn_clip=float(os.environ.get('MF_ATTN_CLIP', '0.99')))
+                s_attn=float(os.environ.get('MF_S_ATTN', '0')),
+                attn_clip=float(os.environ.get('MF_ATTN_CLIP', '0.99')),
+                norm_k=float(os.environ.get('MF_NORM_K', '2.0')))
 
 
 # ----------------------------------------------------------------------------- (1) motion map
-def motion_map(tokens, attn=None, s_time=0.5, s_space=0.5, s_attn=0.5, attn_clip=0.99):
+def motion_map(tokens, attn=None, s_time=0.5, s_space=0.5, s_attn=0.0, attn_clip=0.99, norm_k=2.0):
     """tokens: [B, T, N, D] patch tokens of T frames (N = GRID * GRID).
     attn:   [B, T, N] CLS -> patch attention of each frame, or None.
+    norm_k: patches whose token norm exceeds norm_k x the frame median are treated as ViT
+            artifact tokens and ignored (0 = keep all).
     Returns raw map m0 [B, T-1, N], refined map m3 [B, T-1, N] and persistence map [B, N]."""
     z = tokens.float()
-    z = z / (z.norm(dim=-1, keepdim=True) + 1e-6)
+    nrm = z.norm(dim=-1)                                                     # [B, T, N]
+    z = z / (nrm[..., None] + 1e-6)
     m0 = (1.0 - (z[:, 1:] * z[:, :-1]).sum(-1)).clamp(min=0)               # change of each patch
+    if norm_k > 0:
+        art = nrm > norm_k * nrm.median(dim=-1, keepdim=True).values         # artifact tokens
+        m0 = m0 * (~(art[:, 1:] | art[:, :-1])).float()
 
     # 1. camera: what changed everywhere at once is removed
     m1 = torch.relu(m0 - m0.median(dim=-1, keepdim=True).values)
