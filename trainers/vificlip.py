@@ -188,7 +188,11 @@ class ViFiCLIP(nn.Module):
             #                  to +1 (last frame), i.e. approximate rank pooling (Bilen et al.).
             self.motion_pool = os.environ.get('MOTION_POOL', 'seg')
             n_diff = 1 if self.motion_pool == 'arp' else self.motion_segs - 1
-            if self.motion_text:
+            # MOTION_DIR=0: drop the order (direction) score, e.g. to use MOTION_SPEED on its own
+            self.motion_dir = os.environ.get('MOTION_DIR', '1') != '0'
+            if not self.motion_dir:
+                pass
+            elif self.motion_text:
                 self.motion_proto_W = nn.Parameter(torch.zeros(n_diff, dim, dim))
             else:
                 self.motion_proto = nn.Parameter(torch.zeros(n_diff, len(classnames), dim))
@@ -285,12 +289,13 @@ class ViFiCLIP(nn.Module):
                 segs = torch.stack([c.mean(dim=1) for c in frames.chunk(self.motion_segs, dim=1)], dim=1)  # [B,S,D]
                 diff_f = segs[:, 1:] - segs[:, :-1]                                                 # [B,S-1,D]
             diff_f = diff_f / (diff_f.norm(dim=-1, keepdim=True) + 1e-6)
-            if self.motion_text:
-                # class motion vectors from text: P[s, c] = W[s] @ text[c]
-                protos = torch.einsum('cd,sed->sce', text_features.float(), self.motion_proto_W.float())
-            else:
-                protos = self.motion_proto.float()                                                  # [S-1,C,D]
-            logits = logits + logit_scale * torch.einsum('bsd,scd->bc', diff_f, protos)
+            if self.motion_dir:
+                if self.motion_text:
+                    # class motion vectors from text: P[s, c] = W[s] @ text[c]
+                    protos = torch.einsum('cd,sed->sce', text_features.float(), self.motion_proto_W.float())
+                else:
+                    protos = self.motion_proto.float()                                              # [S-1,C,D]
+                logits = logits + logit_scale * torch.einsum('bsd,scd->bc', diff_f, protos)
             if self.motion_speed:
                 fn = frames / (frames.norm(dim=-1, keepdim=True) + 1e-6)                            # [B,T,D]
                 speed = (fn[:, 1:] - fn[:, :-1]).norm(dim=-1).mean(dim=1)                           # [B]
