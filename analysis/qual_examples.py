@@ -42,7 +42,7 @@ def frames(path, k=4):
     return out
 
 
-fig, axes = plt.subplots(len(NAMES), 4, figsize=(12, 2.9 * len(NAMES)))
+fig, axes = plt.subplots(len(NAMES), 4, figsize=(12, 2.35 * len(NAMES)), gridspec_kw=dict(wspace=0.03, hspace=0.32))
 for i, name in enumerate(NAMES):
     rb, re_, rr = row(b, name), row(e, name), row(r, name)
     for j, img in enumerate(frames(paths[name])):
@@ -52,6 +52,6 @@ for i, name in enumerate(NAMES):
         f'GT: {re_.label}   |   Baseline: {rb.pred} ({rb.conf:.2f})   |   '
         f'Order score: {re_.pred} ({re_.conf:.2f})   |   Reversed: {rr.pred}',
         loc='left', fontsize=10)
-plt.tight_layout()
+plt.subplots_adjust(left=0.01, right=0.99, top=0.96, bottom=0.01)
 plt.savefig(OUT, dpi=150)
 print('saved', OUT)
