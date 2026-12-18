@@ -187,6 +187,12 @@ class ResidualAttentionBlock_ViFi_CLIP(nn.Module):
         # MOTION_FLOW: keep this block's CLS -> token attention (head average, detached)
         self.keep_attn = False
         self.last_attn = None
+        # ORDER_TOKEN: one extra key/value per frame = the video's order direction (late - early
+        # mean of this block's CLS inputs); its attention logit gets a learnable offset (order_gate)
+        # that starts very negative, so the block starts as the original one. n_frames is set
+        # by the video model before every encoder call.
+        self.order_gate = None
+        self.n_frames = None
         if i != 0:
             self.add_prompt = add_prompt
             if self.add_prompt:
@@ -202,8 +208,32 @@ class ResidualAttentionBlock_ViFi_CLIP(nn.Module):
         else:
             self.add_prompt = False
 
+    def attention_with_order_token(self, x: torch.Tensor):
+        """Same multi-head attention as self.attn, plus one order key/value per frame (see __init__)."""
+        L, N, D = x.shape
+        h = self.attn.num_heads
+        hd = D // h
+        T = self.n_frames
+        B = N // T
+        w, bias = self.attn.in_proj_weight, self.attn.in_proj_bias
+        q, k, v = F.linear(x, w, bias).chunk(3, dim=-1)                       # [L, N, D] each
+        cls = x[0].reshape(B, T, D)
+        order = cls[:, T // 2:].mean(1) - cls[:, :T // 2].mean(1)            # [B, D]
+        order = order.repeat_interleave(T, dim=0)[None]                       # [1, N, D]
+        _, ko, vo = F.linear(order, w, bias).chunk(3, dim=-1)
+        k, v = torch.cat([k, ko], 0), torch.cat([v, vo], 0)                   # [L+1, N, D]
+        heads = lambda t: t.reshape(t.shape[0], N * h, hd).transpose(0, 1)    # [N*h, len, hd]
+        qh, kh, vh = heads(q), heads(k), heads(v)
+        s = torch.bmm(qh * hd ** -0.5, kh.transpose(1, 2))                    # [N*h, L, L+1]
+        s = torch.cat([s[..., :-1], s[..., -1:] + self.order_gate.to(s.dtype)], -1)
+        a = s.float().softmax(-1).to(vh.dtype)
+        out = torch.bmm(a, vh).transpose(0, 1).reshape(L, N, D)
+        return self.attn.out_proj(out)
+
     def attention(self, x: torch.Tensor):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
+        if self.order_gate is not None and self.n_frames:
+            return self.attention_with_order_token(x)
         if self.keep_attn:
             out, w = self.attn(x, x, x, need_weights=True, average_attn_weights=True, attn_mask=self.attn_mask)
             self.last_attn = w[:, 0, :].detach()  # [N, L]: CLS row

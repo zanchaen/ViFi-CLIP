@@ -199,6 +199,15 @@ class ViFiCLIP(nn.Module):
             self.motion_speed = os.environ.get('MOTION_SPEED', '0') == '1'
             if self.motion_speed:
                 self.motion_proto_speed = nn.Parameter(torch.zeros(len(classnames)))
+        # ORDER_TOKEN=1: order token inside the image encoder (clip/model.py, attention_with_order_token)
+        #   in blocks ORDER_TOKEN_LAYERS (default 8,9,10,11), one learnable gate per block.
+        self.use_order_token = os.environ.get('ORDER_TOKEN', '0') == '1'
+        if self.use_order_token:
+            blocks = clip_model.visual.transformer.resblocks
+            self.ot_blocks = [int(i) for i in os.environ.get('ORDER_TOKEN_LAYERS', '8,9,10,11').split(',')]
+            init = float(os.environ.get('OT_INIT', '-6'))
+            for i in self.ot_blocks:
+                blocks[i].order_gate = nn.Parameter(torch.tensor(init))
         # MOTION_FLOW=1: sliced motion transport on patch tokens (trainers/motion_flow.py).
         #   logit_c += logit_scale * rho * <feats / scale, W_c>, feats = (up, down, side, out, in),
         #   W zero-initialised, rho = share of motion that survives the fixed filters.
@@ -238,6 +247,9 @@ class ViFiCLIP(nn.Module):
         b, t, c, h, w = image.size()
         # Remove the batch dimensions
         image = image.reshape(-1, c, h, w)
+        if self.use_order_token:
+            for i in self.ot_blocks:
+                self.image_encoder.transformer.resblocks[i].n_frames = t
         # Now pass the image into CLIP visual encoder
         image_features = self.image_encoder(image.type(self.dtype))
         # Now again attach the batch dimensions

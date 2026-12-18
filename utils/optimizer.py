@@ -44,12 +44,16 @@ def build_optimizer(config, model):
     head = [p for n, p in model.named_parameters() if 'motion_proto' in n]
     rest = [p for n, p in model.named_parameters() if 'motion_proto' not in n]
     flow = [p for n, p in model.named_parameters() if 'motion_flow' in n]
-    rest = [p for n, p in model.named_parameters() if 'motion_proto' not in n and 'motion_flow' not in n]
+    gate = [p for n, p in model.named_parameters() if 'order_gate' in n]
+    rest = [p for n, p in model.named_parameters()
+            if 'motion_proto' not in n and 'motion_flow' not in n and 'order_gate' not in n]
     groups = [{'params': rest}]
     if head:  # only when MOTION_HEAD=1; otherwise identical to the original optimizer
         groups.append({'params': head, 'lr': head_lr})
     if flow:  # only when MOTION_FLOW=1: per-class weights of the five motion amounts, no decay
         groups.append({'params': flow, 'lr': float(os.environ.get('MF_LR', '1e-3')), 'weight_decay': 0.0})
+    if gate:  # only when ORDER_TOKEN=1: one attention-logit offset per block, no decay
+        groups.append({'params': gate, 'lr': float(os.environ.get('OT_LR', '5e-2')), 'weight_decay': 0.0})
     optimizer = optim.AdamW(groups, lr=config.TRAIN.LR,
                             weight_decay=config.TRAIN.WEIGHT_DECAY,
                             betas=(0.9, 0.98), eps=1e-8, )
